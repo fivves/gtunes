@@ -15,6 +15,27 @@ const SWEEP_START_DELAY_MS: u64 = 2_500;
 const SWEEP_STEP_PX: f64 = 14.0;
 const SWEEP_SECONDS: u64 = 10;
 
+/// `GTUNES_PERF_TIMING=1` prints one line per measured phase, so a slow
+/// interaction becomes a number instead of an impression.
+pub(crate) fn perf_timing() -> bool {
+    std::env::var_os("GTUNES_PERF_TIMING").is_some()
+}
+
+/// Time one piece of work and print it when timing is on.
+pub(crate) fn perf_time<R>(label: &str, body: impl FnOnce() -> R) -> R {
+    if !perf_timing() {
+        return body();
+    }
+    let started = Instant::now();
+    let result = body();
+    eprintln!(
+        "perf-timing: {:>10.1}ms  {}",
+        started.elapsed().as_secs_f64() * 1000.0,
+        label
+    );
+    result
+}
+
 pub(crate) fn install_perf_hooks(root: &gtk::Box, state: Rc<RefCell<UiState>>) {
     if std::env::var_os("GTUNES_UI_PERF").is_none() {
         return;

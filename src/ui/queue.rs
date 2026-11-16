@@ -20,6 +20,64 @@ pub(crate) struct NextUpPageView {
     pub(crate) empty: gtk::Box,
     pub(crate) list: gtk::Box,
     pub(crate) rows: Rc<RefCell<Vec<gtk::Button>>>,
+    /// The rows themselves, kept across rebuilds. Rebinding text on a widget we
+    /// already built is ~50x cheaper than destroying 50 rows and constructing
+    /// 50 new ones, each with four controllers, on every track change.
+    pub(crate) slots: RefCell<Vec<NextUpRow>>,
+}
+
+/// One row of the Next Up list, with the handles needed to retarget it.
+///
+/// The index/position it currently stands for lives in a cell rather than in a
+/// closure capture, so the click, drag and drop handlers keep working after the
+/// row has been rebound to a different track.
+pub(crate) struct NextUpRow {
+    button: gtk::Button,
+    art: gtk::Image,
+    index_label: gtk::Label,
+    title: gtk::Label,
+    artist: gtk::Label,
+    duration: gtk::Label,
+    position: Rc<Cell<usize>>,
+    track_index: Rc<Cell<Option<usize>>>,
+    artwork_url: Rc<RefCell<Option<String>>>,
+}
+
+impl NextUpRow {
+    /// Point an existing row at a different track and slot.
+    fn bind(&mut self, position: usize, track_index: usize, track: &UiTrack) {
+        self.button.set_visible(true);
+        self.position.set(position);
+        self.track_index.set(Some(track_index));
+        self.index_label.set_text(&(position + 1).to_string());
+        self.button
+            .set_tooltip_text(Some(&format!("Play {}", track.title)));
+        self.title.set_text(&track.title);
+        self.artist.set_text(&track.artist);
+        self.duration.set_text(&track.duration);
+
+        // Only touch the artwork when it actually changed; the cover decode is
+        // asynchronous and re-requesting it would blank the tile every rebuild.
+        if *self.artwork_url.borrow() != track.thumbnail_artwork_url {
+            *self.artwork_url.borrow_mut() = track.thumbnail_artwork_url.clone();
+            self.art.set_paintable(Option::<&gtk::gdk::Paintable>::None);
+            self.art.set_icon_name(Some("audio-x-generic-symbolic"));
+            load_queue_art(
+                track.thumbnail_artwork_url.clone(),
+                self.art.clone(),
+                self.artwork_url.clone(),
+            );
+        }
+    }
+
+    /// Park a row the current queue does not fill. Hidden rows stay built, so
+    /// coming back to a longer queue costs nothing.
+    fn unbind(&mut self, position: usize) {
+        self.button.set_visible(false);
+        self.position.set(position);
+        self.track_index.set(None);
+        *self.artwork_url.borrow_mut() = None;
+    }
 }
 
 pub(crate) fn next_up_page(state: Rc<RefCell<UiState>>) -> gtk::ScrolledWindow {
@@ -64,6 +122,7 @@ pub(crate) fn next_up_page(state: Rc<RefCell<UiState>>) -> gtk::ScrolledWindow {
         empty,
         list,
         rows: Rc::new(RefCell::new(Vec::new())),
+        slots: RefCell::new(Vec::new()),
     }));
     rebuild_queue_list(&state);
     scroll
@@ -328,47 +387,51 @@ pub(crate) fn queue_card(state: Rc<RefCell<UiState>>) -> gtk::Box {
 }
 
 pub(crate) fn rebuild_queue_list(state: &Rc<RefCell<UiState>>) {
-    let (queue_view, upcoming) = {
+    let (queue_view, upcoming) = perf_time("queue: collect upcoming", || {
         let ui = state.borrow();
         (ui.queue_view.clone(), queued_tracks(&ui))
-    };
+    });
     if let Some(queue_view) = queue_view {
-        queue_view.empty.set_visible(upcoming.is_empty());
+        perf_time("queue: preview rows", || {
+            queue_view.empty.set_visible(upcoming.is_empty());
 
-        for (row, item) in queue_view.rows.iter().zip(
-            upcoming
-                .into_iter()
-                .map(Some)
-                .chain(std::iter::repeat(None)),
-        ) {
-            let Some((index, track)) = item else {
-                row.button.set_visible(false);
-                *row.track_index.borrow_mut() = None;
-                *row.artwork_url.borrow_mut() = None;
-                continue;
-            };
+            for (row, item) in queue_view.rows.iter().zip(
+                upcoming
+                    .into_iter()
+                    .map(Some)
+                    .chain(std::iter::repeat(None)),
+            ) {
+                let Some((index, track)) = item else {
+                    row.button.set_visible(false);
+                    *row.track_index.borrow_mut() = None;
+                    *row.artwork_url.borrow_mut() = None;
+                    continue;
+                };
 
-            row.button.set_visible(true);
-            row.button
-                .set_tooltip_text(Some(&format!("Play {}", track.title)));
-            *row.track_index.borrow_mut() = Some(index);
-            row.title.set_text(&track.title);
-            row.artist.set_text(&track.artist);
+                row.button.set_visible(true);
+                row.button
+                    .set_tooltip_text(Some(&format!("Play {}", track.title)));
+                *row.track_index.borrow_mut() = Some(index);
+                row.title.set_text(&track.title);
+                row.artist.set_text(&track.artist);
 
-            if *row.artwork_url.borrow() != track.thumbnail_artwork_url {
-                *row.artwork_url.borrow_mut() = track.thumbnail_artwork_url.clone();
-                row.art.set_paintable(Option::<&gtk::gdk::Paintable>::None);
-                row.art.set_icon_name(Some("audio-x-generic-symbolic"));
-                load_queue_art(
-                    track.thumbnail_artwork_url,
-                    row.art.clone(),
-                    row.artwork_url.clone(),
-                );
+                if *row.artwork_url.borrow() != track.thumbnail_artwork_url {
+                    *row.artwork_url.borrow_mut() = track.thumbnail_artwork_url.clone();
+                    row.art.set_paintable(Option::<&gtk::gdk::Paintable>::None);
+                    row.art.set_icon_name(Some("audio-x-generic-symbolic"));
+                    load_queue_art(
+                        track.thumbnail_artwork_url,
+                        row.art.clone(),
+                        row.artwork_url.clone(),
+                    );
+                }
             }
-        }
+        });
     }
 
-    rebuild_next_up_page(state);
+    perf_time("queue: rebuild_next_up_page", || {
+        rebuild_next_up_page(state)
+    });
 }
 
 pub(crate) fn rebuild_next_up_page(state: &Rc<RefCell<UiState>>) {
@@ -381,45 +444,47 @@ pub(crate) fn rebuild_next_up_page(state: &Rc<RefCell<UiState>>) {
     };
 
     next_up_view.empty.set_visible(upcoming.is_empty());
-    while let Some(child) = next_up_view.list.first_child() {
-        next_up_view.list.remove(&child);
-    }
-    next_up_view.rows.borrow_mut().clear();
 
-    for (position, (index, track)) in upcoming.into_iter().enumerate() {
-        let row = next_up_row(
-            state.clone(),
-            position,
-            index,
-            track,
-            next_up_view.rows.clone(),
-        );
-        next_up_view.list.append(&row);
-        next_up_view.rows.borrow_mut().push(row);
+    let mut slots = next_up_view.slots.borrow_mut();
+    while slots.len() < upcoming.len() {
+        let row = next_up_row(state.clone(), next_up_view.rows.clone());
+        next_up_view.list.append(&row.button);
+        next_up_view.rows.borrow_mut().push(row.button.clone());
+        slots.push(row);
+    }
+
+    for (position, row) in slots.iter_mut().enumerate() {
+        match upcoming.get(position) {
+            Some((index, track)) => row.bind(position, *index, track),
+            None => row.unbind(position),
+        }
     }
 }
 
+/// Build an empty Next Up row. It carries no track until `NextUpRow::bind`
+/// points it at one, so a row is built once and reused for every track that
+/// later occupies its slot.
 pub(crate) fn next_up_row(
     state: Rc<RefCell<UiState>>,
-    position: usize,
-    track_index: usize,
-    track: UiTrack,
     rows: Rc<RefCell<Vec<gtk::Button>>>,
-) -> gtk::Button {
+) -> NextUpRow {
+    let position = Rc::new(Cell::new(0usize));
+    let track_index: Rc<Cell<Option<usize>>> = Rc::new(Cell::new(None));
+    let artwork_url: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+
     let button = gtk::Button::new();
     button.add_css_class("flat");
     button.add_css_class("next-up-row");
     button.set_halign(Align::Fill);
     button.set_hexpand(true);
     button.set_cursor_from_name(Some("pointer"));
-    button.set_tooltip_text(Some(&format!("Play {}", track.title)));
 
     let row = gtk::Box::new(Orientation::Horizontal, 14);
     row.set_halign(Align::Fill);
     row.set_hexpand(true);
     row.set_valign(Align::Center);
 
-    let index_label = label(&(position + 1).to_string(), "next-up-index");
+    let index_label = label("", "next-up-index");
     index_label.set_xalign(0.5);
     index_label.set_valign(Align::Center);
     row.append(&index_label);
@@ -435,11 +500,11 @@ pub(crate) fn next_up_row(
     text.set_halign(Align::Fill);
     text.set_valign(Align::Center);
     text.set_hexpand(true);
-    let title = label(&track.title, "next-up-title");
+    let title = label("", "next-up-title");
     title.set_single_line_mode(true);
     title.set_lines(1);
     title.set_valign(Align::End);
-    let artist = label(&track.artist, "next-up-artist");
+    let artist = label("", "next-up-artist");
     artist.set_single_line_mode(true);
     artist.set_lines(1);
     artist.set_valign(Align::Start);
@@ -451,7 +516,7 @@ pub(crate) fn next_up_row(
     trailing.add_css_class("next-up-trailing");
     trailing.set_valign(Align::Center);
 
-    let duration = label(&track.duration, "meta");
+    let duration = label("", "meta");
     duration.add_css_class("next-up-time");
     duration.add_css_class("mono");
     duration.set_xalign(1.0);
@@ -469,31 +534,35 @@ pub(crate) fn next_up_row(
     button.set_child(Some(&row));
     {
         let state = state.clone();
+        let gesture_track_index = track_index.clone();
         button.connect_clicked(move |_| {
-            play_track_at_existing_order(&state, track_index);
+            let Some(index) = gesture_track_index.get() else {
+                return;
+            };
+            play_track_at_existing_order(&state, index);
         });
     }
     {
         let state = state.clone();
+        let gesture_track_index = track_index.clone();
         connect_play_next_gesture(&button, move || {
-            queue_existing_track_next(&state, track_index)
+            let Some(index) = gesture_track_index.get() else {
+                return false;
+            };
+            queue_existing_track_next(&state, index)
         });
     }
 
-    let artwork_url = Rc::new(RefCell::new(track.thumbnail_artwork_url.clone()));
-    load_queue_art(
-        track.thumbnail_artwork_url.clone(),
-        art.clone(),
-        artwork_url.clone(),
-    );
-
     let drag_source = gtk::DragSource::new();
     drag_source.set_actions(gtk::gdk::DragAction::MOVE);
-    drag_source.connect_prepare(move |_, _, _| {
-        Some(gtk::gdk::ContentProvider::for_value(
-            &(position as u32).to_value(),
-        ))
-    });
+    {
+        let drag_position = position.clone();
+        drag_source.connect_prepare(move |_, _, _| {
+            Some(gtk::gdk::ContentProvider::for_value(
+                &(drag_position.get() as u32).to_value(),
+            ))
+        });
+    }
     {
         let button = button.clone();
         drag_source.connect_drag_begin(move |_, _| {
@@ -517,6 +586,7 @@ pub(crate) fn next_up_row(
     {
         let button = button.clone();
         let rows_motion = rows.clone();
+        let motion_position = position.clone();
         drop_target.connect_motion(move |_, _, y| {
             let is_drop_after = y >= f64::from(button.height()) / 2.0;
             button.remove_css_class("drop-before");
@@ -526,7 +596,7 @@ pub(crate) fn next_up_row(
             } else {
                 button.add_css_class("drop-before");
             }
-            let insert_at = position + usize::from(is_drop_after);
+            let insert_at = motion_position.get() + usize::from(is_drop_after);
             let rows_ref = rows_motion.borrow();
             for (i, row) in rows_ref.iter().enumerate() {
                 row.remove_css_class("dodge-up");
@@ -556,6 +626,7 @@ pub(crate) fn next_up_row(
         let state = state.clone();
         let button = button.clone();
         let rows_drop = rows.clone();
+        let drop_position = position.clone();
         drop_target.connect_drop(move |_, value, _, y| {
             button.remove_css_class("drop-before");
             button.remove_css_class("drop-after");
@@ -566,13 +637,23 @@ pub(crate) fn next_up_row(
             let Ok(from) = value.get::<u32>() else {
                 return false;
             };
-            let to_slot = position + usize::from(y >= f64::from(button.height()) / 2.0);
+            let to_slot = drop_position.get() + usize::from(y >= f64::from(button.height()) / 2.0);
             move_next_up_track(&state, from as usize, to_slot)
         });
     }
     button.add_controller(drop_target);
 
-    button
+    NextUpRow {
+        button,
+        art,
+        index_label,
+        title,
+        artist,
+        duration,
+        position,
+        track_index,
+        artwork_url,
+    }
 }
 
 pub(crate) fn next_up_link_button(state: Rc<RefCell<UiState>>) -> gtk::Button {
