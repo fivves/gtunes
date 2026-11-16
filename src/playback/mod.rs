@@ -3,6 +3,7 @@ pub(crate) mod session;
 use gst::prelude::*;
 use std::collections::VecDeque;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,8 +29,8 @@ const YOUTUBE_AUDIO_FORMAT: &str =
 pub enum PlaybackError {
     #[error("GStreamer playbin element is unavailable")]
     PlaybinUnavailable,
-    #[error("GStreamer state change failed: {0}")]
-    StateChange(#[from] gst::StateChangeError),
+    #[error("the playback thread is gone")]
+    ThreadGone,
     #[error("GStreamer seek failed: {0}")]
     Seek(#[from] gst::glib::BoolError),
 }
@@ -143,12 +144,126 @@ fn resolve_stream_with_command(
     Ok(Url::parse(stream_url)?)
 }
 
+/// Every pipeline mutation, in the order the UI asked for it.
+///
+/// These run on their own thread because they are not cheap and not
+/// predictable: `set_state` waits for the streaming thread, which on the
+/// network-mounted library is blocked in a file read, and the measured wait was
+/// 17ms on a warm cache but 1.8-2.1s for a track switch. That wait used to
+/// happen on the GTK main thread, so starting or switching a song froze the
+/// window for as long as the mount took.
+enum PipelineCommand {
+    #[cfg(test)]
+    Volume(f64),
+    Play {
+        uri: String,
+        headers: Vec<(String, String)>,
+    },
+    Pause,
+    Resume,
+    Stop,
+    Seek(Duration),
+}
+
+/// A position/duration the pipeline has not answered yet.
+const UNKNOWN_NANOS: u64 = u64::MAX;
+
+/// How often the engine thread samples the pipeline clock. The UI reads the
+/// sample, so this is the resolution of the progress bar, not of playback.
+const CLOCK_SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
+
+fn sample_clock(playbin: &gst::Element, position: &AtomicU64, duration: &AtomicU64) {
+    let at = playbin
+        .query_position::<gst::ClockTime>()
+        .map(|time| time.nseconds())
+        .unwrap_or(UNKNOWN_NANOS);
+    let total = playbin
+        .query_duration::<gst::ClockTime>()
+        .map(|time| time.nseconds())
+        .unwrap_or(UNKNOWN_NANOS);
+    position.store(at, AtomicOrdering::Relaxed);
+    duration.store(total, AtomicOrdering::Relaxed);
+}
+
+fn run_pipeline(
+    playbin: gst::Element,
+    headers: Arc<Mutex<Vec<(String, String)>>>,
+    position: Arc<AtomicU64>,
+    duration: Arc<AtomicU64>,
+    commands: std::sync::mpsc::Receiver<PipelineCommand>,
+) {
+    loop {
+        let command = match commands.recv_timeout(CLOCK_SAMPLE_INTERVAL) {
+            Ok(command) => command,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                sample_clock(&playbin, &position, &duration);
+                continue;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        let started = Instant::now();
+        match command {
+            #[cfg(test)]
+            PipelineCommand::Volume(volume) => playbin.set_property("volume", volume),
+            PipelineCommand::Play {
+                uri,
+                headers: request_headers,
+            } => {
+                position.store(UNKNOWN_NANOS, AtomicOrdering::Relaxed);
+                duration.store(UNKNOWN_NANOS, AtomicOrdering::Relaxed);
+                let _ = playbin.set_state(gst::State::Null);
+                if let Ok(mut current) = headers.lock() {
+                    *current = request_headers;
+                }
+                playbin.set_property("uri", uri.as_str());
+                if let Err(error) = playbin.set_state(gst::State::Playing) {
+                    tracing::warn!(%error, "failed to start the pipeline");
+                }
+            }
+            PipelineCommand::Pause => {
+                if let Err(error) = playbin.set_state(gst::State::Paused) {
+                    tracing::warn!(%error, "failed to pause the pipeline");
+                }
+            }
+            PipelineCommand::Resume => {
+                if let Err(error) = playbin.set_state(gst::State::Playing) {
+                    tracing::warn!(%error, "failed to resume the pipeline");
+                }
+            }
+            PipelineCommand::Stop => {
+                position.store(UNKNOWN_NANOS, AtomicOrdering::Relaxed);
+                duration.store(UNKNOWN_NANOS, AtomicOrdering::Relaxed);
+                let _ = playbin.set_state(gst::State::Null);
+            }
+            PipelineCommand::Seek(position) => {
+                let nanos = position.as_nanos().min(u64::MAX as u128) as u64;
+                let _ = playbin.seek_simple(
+                    gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT,
+                    gst::ClockTime::from_nseconds(nanos),
+                );
+            }
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= Duration::from_millis(16) {
+            tracing::debug!(
+                ms = elapsed.as_secs_f64() * 1000.0,
+                "pipeline state change took a while (off the UI thread)"
+            );
+        }
+    }
+    let _ = playbin.set_state(gst::State::Null);
+}
+
 #[derive(Debug)]
 pub struct PlaybackEngine {
-    playbin: gst::Element,
+    commands: std::sync::mpsc::Sender<PipelineCommand>,
+    /// The pipeline clock, sampled by the engine thread. Reading it here never
+    /// queries the pipeline, which is what keeps the UI tick cheap: a query
+    /// blocks while a state change is prerolling.
+    position_nanos: Arc<AtomicU64>,
+    duration_nanos: Arc<AtomicU64>,
     bus: gst::Bus,
     gapless: Arc<Mutex<GaplessState>>,
-    http_headers: Arc<Mutex<Vec<(String, String)>>>,
     state: PlaybackState,
     current_item_id: Option<String>,
     current_stream_kind: Option<PlaybackStreamKind>,
@@ -224,11 +339,26 @@ impl PlaybackEngine {
             None
         });
 
+        let (commands, command_receiver) = std::sync::mpsc::channel::<PipelineCommand>();
+        let position_nanos = Arc::new(AtomicU64::new(UNKNOWN_NANOS));
+        let duration_nanos = Arc::new(AtomicU64::new(UNKNOWN_NANOS));
+        {
+            let playbin = playbin.clone();
+            let headers = http_headers.clone();
+            let position = position_nanos.clone();
+            let duration = duration_nanos.clone();
+            std::thread::Builder::new()
+                .name("gtunes-pipeline".to_string())
+                .spawn(move || run_pipeline(playbin, headers, position, duration, command_receiver))
+                .map_err(|_| PlaybackError::PlaybinUnavailable)?;
+        }
+
         Ok(Self {
-            playbin,
+            commands,
+            position_nanos,
+            duration_nanos,
             bus,
             gapless,
-            http_headers,
             state: PlaybackState::Stopped,
             current_item_id: None,
             current_stream_kind: None,
@@ -284,7 +414,6 @@ impl PlaybackEngine {
             title = %request.title,
             "starting Jellyfin stream"
         );
-        self.playbin.set_state(gst::State::Null)?;
         self.clear_gapless_state();
         self.current_item_id = None;
         self.current_stream_kind = None;
@@ -295,10 +424,10 @@ impl PlaybackEngine {
         self.stalled_since = None;
         self.last_position = None;
         self.frozen_since = None;
-        self.set_http_headers(request.http_headers.clone());
-        self.playbin
-            .set_property("uri", request.stream_url.as_str());
-        self.playbin.set_state(gst::State::Playing)?;
+        self.send(PipelineCommand::Play {
+            uri: request.stream_url.as_str().to_string(),
+            headers: request.http_headers.clone(),
+        })?;
         self.current_item_id = Some(request.item_id);
         self.current_stream_kind = Some(request.stream_kind);
         self.state = PlaybackState::Playing;
@@ -333,42 +462,43 @@ impl PlaybackEngine {
             self.is_buffering = true;
             return Ok(());
         }
-        self.playbin.set_state(gst::State::Playing)?;
+        self.send(PipelineCommand::Resume)?;
         Ok(())
     }
 
     pub fn pause(&mut self) -> Result<(), PlaybackError> {
-        self.playbin.set_state(gst::State::Paused)?;
+        self.send(PipelineCommand::Pause)?;
         self.state = PlaybackState::Paused;
         self.is_buffering = false;
         Ok(())
     }
 
     pub fn pause_live_stream(&mut self) -> Result<(), PlaybackError> {
-        self.playbin.set_state(gst::State::Null)?;
+        self.send(PipelineCommand::Stop)?;
         self.clear_gapless_state();
         self.state = PlaybackState::Paused;
         Ok(())
     }
 
     pub fn position(&self) -> Option<Duration> {
-        self.playbin
-            .query_position::<gst::ClockTime>()
-            .map(|time| Duration::from_nanos(time.nseconds()))
+        clock_duration(&self.position_nanos)
     }
 
     pub fn duration(&self) -> Option<Duration> {
-        self.playbin
-            .query_duration::<gst::ClockTime>()
-            .map(|time| Duration::from_nanos(time.nseconds()))
+        clock_duration(&self.duration_nanos)
     }
 
     pub fn seek(&mut self, position: Duration) -> Result<(), PlaybackError> {
-        self.playbin.seek_simple(
-            gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT,
-            gst::ClockTime::from_nseconds(position.as_nanos().min(u64::MAX as u128) as u64),
-        )?;
+        self.send(PipelineCommand::Seek(position))?;
         Ok(())
+    }
+
+    /// Hand one pipeline change to the engine thread. Never waits for the
+    /// pipeline, which is the whole point: the caller is the GTK main loop.
+    fn send(&self, command: PipelineCommand) -> Result<(), PlaybackError> {
+        self.commands
+            .send(command)
+            .map_err(|_| PlaybackError::ThreadGone)
     }
 
     pub fn take_playback_event(&mut self) -> Option<PlaybackEvent> {
@@ -449,7 +579,7 @@ impl PlaybackEngine {
         if self.stalled {
             return;
         }
-        if self.playbin.set_state(gst::State::Paused).is_err() {
+        if self.send(PipelineCommand::Pause).is_err() {
             return;
         }
         self.stalled = true;
@@ -471,8 +601,8 @@ impl PlaybackEngine {
         self.stalled_since = None;
         self.frozen_since = None;
         if self.state == PlaybackState::Playing {
-            match self.playbin.set_state(gst::State::Playing) {
-                Ok(_) => tracing::info!("stream buffered: playback resumed"),
+            match self.send(PipelineCommand::Resume) {
+                Ok(()) => tracing::info!("stream buffered: playback resumed"),
                 Err(error) => tracing::warn!(%error, "failed to resume after buffering"),
             }
         }
@@ -523,7 +653,7 @@ impl PlaybackEngine {
                 self.stalled = false;
                 self.stalled_since = None;
                 self.frozen_since = None;
-                let _ = self.playbin.set_state(gst::State::Playing);
+                let _ = self.send(PipelineCommand::Resume);
                 tracing::debug!("retrying a stalled stream");
             }
             StallAction::Idle | StallAction::Watching => {}
@@ -531,7 +661,7 @@ impl PlaybackEngine {
     }
 
     pub fn stop(&mut self) -> Result<(), PlaybackError> {
-        self.playbin.set_state(gst::State::Null)?;
+        self.send(PipelineCommand::Stop)?;
         self.clear_gapless_state();
         self.current_item_id = None;
         self.current_stream_kind = None;
@@ -551,17 +681,31 @@ impl PlaybackEngine {
             gapless.transitions.clear();
         }
     }
+}
 
-    fn set_http_headers(&mut self, headers: Vec<(String, String)>) {
-        if let Ok(mut current_headers) = self.http_headers.lock() {
-            *current_headers = headers;
-        }
+#[cfg(test)]
+impl PlaybackEngine {
+    /// Mutes the pipeline so the audio harness makes no noise on a desk with
+    /// speakers attached.
+    fn set_test_volume(&mut self, volume: f64) {
+        let _ = self.commands.send(PipelineCommand::Volume(volume));
+    }
+}
+
+fn clock_duration(value: &AtomicU64) -> Option<Duration> {
+    match value.load(AtomicOrdering::Relaxed) {
+        UNKNOWN_NANOS => None,
+        nanos => Some(Duration::from_nanos(nanos)),
     }
 }
 
 impl Drop for PlaybackEngine {
     fn drop(&mut self) {
-        let _ = self.playbin.set_state(gst::State::Null);
+        // The worker owns the pipeline teardown: dropping the sender ends its
+        // loop, and it sets the pipeline to NULL on the way out. Waiting for
+        // that here would put the same stall back on whichever thread drops the
+        // engine, which at shutdown is the main one.
+        let _ = self.send(PipelineCommand::Stop);
     }
 }
 
@@ -769,7 +913,7 @@ mod tests {
         let url = serve_stalling_body(body, total / 3, Duration::from_secs(6));
 
         let mut engine = PlaybackEngine::new().expect("playbin");
-        engine.playbin.set_property("volume", 0.0);
+        engine.set_test_volume(0.0);
         engine
             .play(PlaybackRequest {
                 item_id: "harness".to_string(),
