@@ -75,7 +75,7 @@ pub(crate) fn install_perf_hooks(root: &gtk::Box, state: Rc<RefCell<UiState>>) {
             };
             let slow = sorted.iter().filter(|ms| **ms > SLOW_FRAME_MS).count();
             println!(
-                "perf: frames={:>3} p50={:5.1}ms p95={:5.1}ms max={:6.1}ms slow={:>3} decodes={} decode_ms={:.0} tiles={}",
+                "perf: frames={:>3} p50={:5.1}ms p95={:5.1}ms max={:6.1}ms slow={:>3} decodes={} decode_ms={:.0} hits={} disk={} entries={} tiles={}",
                 sorted.len(),
                 percentile(0.50),
                 percentile(0.95),
@@ -83,6 +83,9 @@ pub(crate) fn install_perf_hooks(root: &gtk::Box, state: Rc<RefCell<UiState>>) {
                 slow,
                 artwork_decode_count(),
                 artwork_decode_millis(),
+                artwork_cache_hits(),
+                artwork_disk_hits(),
+                artwork_cache_entries(),
                 collection_tiles_built(),
             );
             gtk::glib::ControlFlow::Continue
