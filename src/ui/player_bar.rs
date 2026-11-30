@@ -12,6 +12,11 @@ pub(crate) const PLAYER_ACTION_EDGE_INSET: i32 = 0;
 
 pub(crate) const ACTION_PANEL_WIDTH: i32 = 130;
 
+/// How wide the right-edge action rail is when the player bar's actions move into
+/// it: a 28px button plus a little breathing room, since it sits INSIDE the bar
+/// beside the waveform rather than spanning the window.
+pub(crate) const ACTION_RAIL_WIDTH: i32 = 36;
+
 pub(crate) fn build_player_bar(state: Rc<RefCell<UiState>>) -> gtk::Box {
     let player = gtk::Box::new(Orientation::Horizontal, 14);
     player.add_css_class("player-bar");
@@ -183,10 +188,10 @@ pub(crate) fn build_player_bar(state: Rc<RefCell<UiState>>) -> gtk::Box {
 
     player.append(&actions);
 
-    // Narrow tiers fold the search entry and the utility row into this one
-    // menu. The widgets are moved in and out by the layout tier rather than
-    // duplicated, so there is only ever one search box and one live shuffle
-    // toggle, both still wired to the same state.
+    // Narrow tiers have no room for the search field in the bar, so it moves to
+    // the right-edge icon rail and this button opens it. The field is the real
+    // one, re-parented into the popover by `layout::move_player_actions`, so
+    // there is only ever one live search entry wired to the same state.
     let compact_content = gtk::Box::new(Orientation::Vertical, 6);
     compact_content.add_css_class("compact-menu-content");
     compact_content.set_size_request(240, -1);
@@ -194,16 +199,26 @@ pub(crate) fn build_player_bar(state: Rc<RefCell<UiState>>) -> gtk::Box {
     compact_popover.add_css_class("compact-menu-popover");
     compact_popover.set_child(Some(&compact_content));
     let compact_menu = gtk::MenuButton::builder()
-        .icon_name("open-menu-symbolic")
-        .tooltip_text("Search and settings")
+        .icon_name("system-search-symbolic")
+        .tooltip_text("Search library")
         .build();
     compact_menu.add_css_class("icon-button");
     compact_menu.add_css_class("toolbar-button");
     compact_menu.add_css_class("compact-menu-button");
     compact_menu.set_popover(Some(&compact_popover));
-    compact_menu.set_visible(false);
+    compact_menu.set_visible(true);
 
-    player.append(&compact_menu);
+    // The rail lives at the right END OF THE BAR, beside the waveform: the icons
+    // the bar cannot fit in its top-right corner stack into that column instead
+    // of disappearing. It is hidden here and shown by the layout tier.
+    let action_rail = gtk::Box::new(Orientation::Vertical, 4);
+    action_rail.add_css_class("action-rail");
+    action_rail.set_halign(Align::End);
+    action_rail.set_valign(Align::Center);
+    action_rail.set_size_request(ACTION_RAIL_WIDTH, -1);
+    action_rail.set_visible(false);
+    action_rail.append(&compact_menu);
+    player.append(&action_rail);
 
     {
         let mut ui = state.borrow_mut();
@@ -212,6 +227,7 @@ pub(crate) fn build_player_bar(state: Rc<RefCell<UiState>>) -> gtk::Box {
         ui.player_utility_row = Some(utility_row.clone());
         ui.compact_menu = Some(compact_menu.clone());
         ui.compact_menu_content = Some(compact_content.clone());
+        ui.action_rail = Some(action_rail.clone());
         ui.player_bar = Some(player.clone());
     }
 

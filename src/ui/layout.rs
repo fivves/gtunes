@@ -80,6 +80,9 @@ pub(crate) const COVER_ART_STACK_HEIGHT: i32 = 236;
 /// leave the frame clock alone.
 const WATCH_INTERVAL: Duration = Duration::from_millis(200);
 
+/// How long each forced window-cycle size is held before moving to the next.
+const CYCLE_INTERVAL: Duration = Duration::from_secs(4);
+
 /// With `GTUNES_LAYOUT_DEBUG` set, repeat the current size and tier at least this
 /// often, so a log of a resize gesture shows what the app saw even when nothing
 /// changed.
@@ -203,6 +206,15 @@ impl LayoutClass {
         matches!(self.width, WidthClass::Full | WidthClass::Compact)
     }
 
+    /// Once the bar has no room for them at its right end, the search field and
+    /// the utility row stack in a vertical column beside the waveform instead of
+    /// disappearing.
+    /// Exactly complementary to `shows_player_actions`, so there is always one
+    /// way to reach search, shuffle, cast and settings.
+    pub(crate) fn shows_action_rail(self) -> bool {
+        !self.shows_player_actions()
+    }
+
     pub(crate) fn shows_playback_status(self) -> bool {
         self.height == HeightClass::Tall && self.width != WidthClass::Tiny
     }
@@ -239,6 +251,9 @@ pub(crate) fn install_layout_watcher(root: &gtk::Box, state: Rc<RefCell<UiState>
     let last_size: Cell<(i32, i32)> = Cell::new((0, 0));
     let started = std::time::Instant::now();
     let last_log: Cell<std::time::Instant> = Cell::new(started);
+    let cycle = forced_window_cycle();
+    let cycle_step: Cell<usize> = Cell::new(0);
+    let cycle_at: Cell<std::time::Instant> = Cell::new(started);
 
     gtk::glib::timeout_add_local(WATCH_INTERVAL, move || {
         let Some(root) = watched.upgrade() else {
@@ -269,6 +284,17 @@ pub(crate) fn install_layout_watcher(root: &gtk::Box, state: Rc<RefCell<UiState>
         }
 
         let now = std::time::Instant::now();
+
+        if let (Some(sizes), Some(window)) = (cycle.as_ref(), window.as_ref())
+            && now.duration_since(cycle_at.get()) >= CYCLE_INTERVAL
+        {
+            cycle_at.set(now);
+            let (width, height) = sizes[cycle_step.get() % sizes.len()];
+            cycle_step.set(cycle_step.get() + 1);
+            eprintln!("layout: cycle resize -> {width}x{height}");
+            window.set_default_size(width, height);
+        }
+
         let class = forced_class().unwrap_or_else(|| classify(size.0, size.1));
         let previous = last.get();
         let class_changed = previous != Some(class);
@@ -387,6 +413,24 @@ pub(crate) fn forced_class() -> Option<LayoutClass> {
         _ => return None,
     };
     Some(LayoutClass { width, height })
+}
+
+/// Tuning hook: `GTUNES_LAYOUT_FORCE_WINDOW_CYCLE=732x779,941x900` resizes the
+/// window through those sizes a few seconds apart, so BOTH directions of a tier
+/// transition can be exercised from a script instead of by hand. A resize is the
+/// only way to reach the reverse transition (rail back to player bar), because a
+/// freshly opened window starts at the forced size and never changes tier. Only
+/// active when the variable is set.
+pub(crate) fn forced_window_cycle() -> Option<Vec<(i32, i32)>> {
+    let raw = std::env::var("GTUNES_LAYOUT_FORCE_WINDOW_CYCLE").ok()?;
+    let sizes: Vec<(i32, i32)> = raw
+        .split(',')
+        .filter_map(|step| {
+            let (width, height) = step.trim().split_once('x')?;
+            Some((width.trim().parse().ok()?, height.trim().parse().ok()?))
+        })
+        .collect();
+    (!sizes.is_empty()).then_some(sizes)
 }
 
 /// Diagnostics: `GTUNES_LAYOUT_DEBUG` logs to stderr (the app otherwise throws
@@ -545,9 +589,15 @@ pub(crate) fn apply(root: &gtk::Box, state: &Rc<RefCell<UiState>>, class: Layout
         class.shows_player_actions(),
         "player actions",
     );
-    // The search box and utility row are never moved into this popover, so the
-    // button that opens it must never be offered: it would open an empty menu.
-    set_visible(ui.compact_menu.as_ref(), false, "compact menu");
+    // The rail is the other half of that toggle: the search field and the
+    // utility row are never hidden, they move between the bar's corner and the
+    // rail beside the waveform.
+    let action_rail = class.shows_action_rail();
+    set_visible(ui.action_rail.as_ref(), action_rail, "action rail");
+    // The search button lives in the rail and owns the popover the field moves
+    // into, so it is offered exactly when the rail is: while the field is in the
+    // player bar this button would open an empty popover.
+    set_visible(ui.compact_menu.as_ref(), action_rail, "search menu");
     set_visible(
         Some(&ui.playback_status),
         class.shows_playback_status(),
@@ -586,14 +636,14 @@ fn restructure(state: &Rc<RefCell<UiState>>, previous: Option<LayoutClass>, clas
         .unwrap_or(true);
 
     {
-        // The search box and utility row stay in the player bar at every size.
-        // Moving them into the compact menu's popover stranded the search field:
-        // the menu button is hidden whenever the bar has room, so a field that had
-        // been folded away could not be reached again. Asking for the unfolded
-        // state every tick is free, because the helper returns early when the
-        // widgets are already where they belong.
+        // The search field and the utility row live in the bar's top-right
+        // corner while it has room and in the rail beside the waveform once it
+        // does not. Moving the real widgets
+        // (rather than duplicating them) keeps one live copy of each, and asking
+        // for the tier's placement every tick is free because the helper returns
+        // early when they are already where they belong.
         let mut ui = state.borrow_mut();
-        move_player_actions(&mut ui, false);
+        move_player_actions(&mut ui, class.shows_action_rail());
     }
 
     if artist_changes {
@@ -605,23 +655,29 @@ fn restructure(state: &Rc<RefCell<UiState>>, previous: Option<LayoutClass>, clas
 
     if debug_layout() {
         eprintln!(
-            "layout: applied {class:?} (was {previous:?}) rail={} album={} artist_col={} card={} cover={} actions={} status={}",
+            "layout: applied {class:?} (was {previous:?}) rail={} album={} artist_col={} card={} cover={} actions={} action_rail={} status={}",
             class.uses_icon_rail(),
             class.shows_album_column(),
             class.shows_artist_column(),
             class.shows_sidebar_card(),
             class.shows_cover_art(),
             class.shows_player_actions(),
+            class.shows_action_rail(),
             class.shows_playback_status()
         );
     }
 }
 
-/// Put the search box and the utility row back in the player bar if anything ever
-/// moved them out. Moving the real widgets (rather than duplicating them) means
-/// there is one live copy of each, and this is the only place that re-parents them.
-fn move_player_actions(ui: &mut UiState, into_menu: bool) {
-    if ui.compact_actions_moved == into_menu {
+/// Put the search box and the utility row where the current tier wants them: the
+/// player bar's top-right corner (`into_rail == false`) or the vertical rail at
+/// the bar's right end, beside the waveform. Moving the real widgets (rather
+/// than duplicating them) means there is one live copy of each, and this is the
+/// only place that re-parents them.
+///
+/// In the rail the utility row is stacked vertically, so the shuffle, cast and
+/// settings buttons read as an icon column under the search button.
+fn move_player_actions(ui: &mut UiState, into_rail: bool) {
+    if ui.compact_actions_moved == into_rail {
         return;
     }
 
@@ -635,19 +691,39 @@ fn move_player_actions(ui: &mut UiState, into_menu: bool) {
     else {
         return;
     };
+    let Some(rail) = ui.action_rail.clone() else {
+        return;
+    };
 
     search_box.unparent();
     utility_row.unparent();
 
-    if into_menu {
+    if into_rail {
+        // The search field needs real width, so it goes in the search button's
+        // popover rather than being crushed into a 40px column.
         content.append(&search_box);
-        content.append(&utility_row);
+        utility_row.set_orientation(Orientation::Vertical);
+        // Same 4px pitch as the rail's own spacing, so the four buttons in the
+        // column are evenly spaced rather than tighter at the top.
+        utility_row.set_spacing(4);
+        utility_row.set_halign(Align::Center);
+        utility_row.set_valign(Align::Start);
+        rail.append(&utility_row);
     } else {
+        utility_row.set_orientation(Orientation::Horizontal);
+        utility_row.set_spacing(4);
+        utility_row.set_halign(Align::End);
+        utility_row.set_valign(Align::Start);
+        // Clear the stale child before handing a new one over: after the base
+        // child was unparented, `GtkOverlay::set_child` silently does nothing
+        // (the field came back with no parent and never painted again). Going
+        // through `None` first makes the re-parent take.
+        actions.set_child(None::<&gtk::Widget>);
         actions.set_child(Some(&search_box));
         actions.add_overlay(&utility_row);
     }
 
-    ui.compact_actions_moved = into_menu;
+    ui.compact_actions_moved = into_rail;
 }
 
 #[cfg(test)]
@@ -828,6 +904,24 @@ mod tests {
                 "{width} should keep the real sidebar"
             );
             assert!(class.shows_cover_art(), "{width}x1056 should keep art");
+        }
+    }
+
+    #[test]
+    fn the_action_rail_takes_over_exactly_where_the_player_bar_actions_stop() {
+        // His 732x779 window is the report: the search field and the shuffle,
+        // cast and settings buttons vanished below the compact width. From there
+        // down they belong to the right-edge rail, and above it the bar keeps
+        // them, so search and all three buttons are reachable at every size.
+        for (width, height) in [(732, 779), (519, 1056), (466, 503), (360, 420)] {
+            let class = classify(width, height);
+            assert!(!class.shows_player_actions(), "{width}x{height}");
+            assert!(class.shows_action_rail(), "{width}x{height}");
+        }
+        for (width, height) in [(1896, 1056), (941, 1020), (899, 900), (780, 900)] {
+            let class = classify(width, height);
+            assert!(class.shows_player_actions(), "{width}x{height}");
+            assert!(!class.shows_action_rail(), "{width}x{height}");
         }
     }
 

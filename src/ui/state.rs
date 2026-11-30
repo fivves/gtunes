@@ -84,6 +84,9 @@ pub(crate) struct UiState {
     pub(crate) player_search_box: Option<gtk::Box>,
     pub(crate) player_utility_row: Option<gtk::Box>,
     pub(crate) compact_actions_moved: bool,
+    /// The right-edge icon rail the player bar's search and utility row move to
+    /// once the window is too narrow to hold them in the bar.
+    pub(crate) action_rail: Option<gtk::Box>,
     /// The status line currently reads "Buffering ...", so the tick knows to put
     /// the playing line back once the stream recovers.
     pub(crate) buffering_status_shown: bool,

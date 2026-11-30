@@ -106,6 +106,7 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
         player_search_box: None,
         player_utility_row: None,
         compact_actions_moved: false,
+        action_rail: None,
         buffering_status_shown: false,
         album_grid_signature: None,
         artist_grid_signature: None,
@@ -235,6 +236,7 @@ pub(crate) fn build_body(state: Rc<RefCell<UiState>>) -> gtk::Box {
 
     let content = build_content(state.clone());
     outer.append(&content);
+
     state.borrow_mut().body = Some(outer.clone());
     outer
 }

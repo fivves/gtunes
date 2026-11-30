@@ -1112,6 +1112,41 @@ window {
   min-width: 0;
 }
 
+/* Action rail: inside the player bar, to the right of the waveform. Below the
+   compact width the bar has no room for a search field beside its icons, so the
+   search, shuffle, cast and settings buttons stack in this column instead. It is
+   part of the bar, so it carries no background or border of its own. */
+.action-rail {
+  padding: 0;
+}
+
+/* Bare icons: no pill behind the search button, and every button on the same
+   28px box so the four sit on one even pitch. */
+.action-rail .icon-button,
+.action-rail .icon-button > button,
+.action-rail .toolbar-button,
+.action-rail .compact-menu-button > button,
+.action-rail .cast-menu-button,
+.action-rail .cast-menu-button > button,
+.action-rail .settings-menu-button,
+.action-rail .settings-menu-button > button {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  box-shadow: none;
+}
+
+.action-rail .icon-button:hover,
+.action-rail .icon-button > button:hover,
+.action-rail .compact-menu-button > button:hover,
+.action-rail .cast-menu-button > button:hover,
+.action-rail .settings-menu-button > button:hover {
+  background: alpha(@window_fg_color, .08);
+}
+
 /* Icon rail: the nav labels are hidden in Rust, so this reclaims the width and
    padding the full sidebar reserves. */
 .layout-narrow .sidebar,

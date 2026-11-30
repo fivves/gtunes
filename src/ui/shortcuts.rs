@@ -25,7 +25,20 @@ pub(crate) fn connect_app_shortcuts(root: &gtk::Box, state: Rc<RefCell<UiState>>
                 gtk::gdk::Key::_5 => set_library_page(&state, LibraryPage::Radio),
                 gtk::gdk::Key::s | gtk::gdk::Key::S => toggle_shuffle(&state),
                 gtk::gdk::Key::f | gtk::gdk::Key::F => {
-                    if let Some(search) = state.borrow().search_entry.as_ref() {
+                    // In the narrow tiers the real search field lives in the
+                    // rail's search popover, so opening that popover is what
+                    // makes Ctrl+F reach it. Cloning first, because `popup()`
+                    // can run handlers that borrow the state.
+                    let (search, menu) = {
+                        let ui = state.borrow();
+                        (ui.search_entry.clone(), ui.compact_menu.clone())
+                    };
+                    if let Some(search) = search {
+                        if !search.is_mapped()
+                            && let Some(menu) = menu
+                        {
+                            menu.popup();
+                        }
                         search.grab_focus();
                     }
                 }
