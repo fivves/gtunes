@@ -474,7 +474,13 @@ pub(crate) fn refresh_album_grid(state: &Rc<RefCell<UiState>>) {
     clear_flow_box(&grid);
 
     if albums.is_empty() {
-        grid.insert(&collection_empty_state("No albums found"), -1);
+        grid.insert(
+            &collection_empty_state(
+                "No albums found",
+                "Try a different search or connect to Jellyfin.",
+            ),
+            -1,
+        );
         return;
     }
 
@@ -504,7 +510,13 @@ pub(crate) fn refresh_artist_grid(state: &Rc<RefCell<UiState>>) {
     clear_flow_box(&grid);
 
     if artists.is_empty() {
-        grid.insert(&collection_empty_state("No artists found"), -1);
+        grid.insert(
+            &collection_empty_state(
+                "No artists found",
+                "Try a different search or connect to Jellyfin.",
+            ),
+            -1,
+        );
         return;
     }
 
@@ -534,7 +546,13 @@ pub(crate) fn refresh_playlist_grid(state: &Rc<RefCell<UiState>>) {
     clear_flow_box(&grid);
 
     if playlists.is_empty() {
-        grid.insert(&collection_empty_state("No playlists found"), -1);
+        grid.insert(
+            &collection_empty_state(
+                "No playlists found",
+                "Try a different search or connect to Jellyfin.",
+            ),
+            -1,
+        );
         return;
     }
 
@@ -665,14 +683,11 @@ pub(crate) fn render_playlist_tiles_batched(
     });
 }
 
-pub(crate) fn collection_empty_state(text: &str) -> gtk::Box {
+pub(crate) fn collection_empty_state(text: &str, detail: &str) -> gtk::Box {
     let empty = gtk::Box::new(Orientation::Vertical, 8);
     empty.add_css_class("collection-empty");
     empty.append(&label(text, "rail-title"));
-    empty.append(&label(
-        "Try a different search or connect to Jellyfin.",
-        "meta",
-    ));
+    empty.append(&label(detail, "meta"));
     empty
 }
 
@@ -1280,22 +1295,22 @@ pub(crate) fn update_nav_counts(state: &Rc<RefCell<UiState>>) {
     };
 
     if let Some(label) = track_label.as_ref() {
-        label.set_text(&tracks.to_string());
+        label.set_text(&group_digits(tracks));
     }
     if let Some(label) = album_label.as_ref() {
-        label.set_text(&albums.to_string());
+        label.set_text(&group_digits(albums));
     }
     if let Some(label) = artist_label.as_ref() {
-        label.set_text(&artists.to_string());
+        label.set_text(&group_digits(artists));
     }
     if let Some(label) = playlist_label.as_ref() {
-        label.set_text(&playlists.to_string());
+        label.set_text(&group_digits(playlists));
     }
     if let Some(label) = radio_label.as_ref() {
-        label.set_text(&radio_stations.to_string());
+        label.set_text(&group_digits(radio_stations));
     }
     if let Some(label) = queue_label.as_ref() {
-        label.set_text(&queued.to_string());
+        label.set_text(&group_digits(queued));
     }
 }
 
@@ -1347,38 +1362,48 @@ pub(crate) fn update_page_summary(ui: &UiState) {
             ));
             return;
         }
-        ui.page_summary
-            .set_text(&format!("{title} | {} matching tracks", ui.tracks.len()));
+        ui.page_summary.set_text(&format!(
+            "{title} | {} matching tracks",
+            group_digits(ui.tracks.len())
+        ));
         return;
     }
 
     match ui.active_page {
         LibraryPage::Tracks => {
-            ui.page_summary
-                .set_text(&format!("Tracks | {} tracks", ui.all_tracks.len()));
+            ui.page_summary.set_text(&format!(
+                "Tracks | {} tracks",
+                group_digits(ui.all_tracks.len())
+            ));
         }
         LibraryPage::Albums => {
-            ui.page_summary
-                .set_text(&format!("Albums | {} albums", ui.library_albums.len()));
+            ui.page_summary.set_text(&format!(
+                "Albums | {} albums",
+                group_digits(ui.library_albums.len())
+            ));
         }
         LibraryPage::Artists => {
-            ui.page_summary
-                .set_text(&format!("Artists | {} artists", ui.library_artists.len()));
+            ui.page_summary.set_text(&format!(
+                "Artists | {} artists",
+                group_digits(ui.library_artists.len())
+            ));
         }
         LibraryPage::Playlists => {
-            ui.page_summary
-                .set_text(&format!("Playlists | {} playlists", ui.playlists.len()));
+            ui.page_summary.set_text(&format!(
+                "Playlists | {} playlists",
+                group_digits(ui.playlists.len())
+            ));
         }
         LibraryPage::Radio => {
             ui.page_summary.set_text(&format!(
                 "Radio | {} Stations",
-                radio_stations_for_display_from(&ui.radio_stations).len()
+                group_digits(radio_stations_for_display_from(&ui.radio_stations).len())
             ));
         }
         LibraryPage::NextUp => {
             ui.page_summary.set_text(&format!(
                 "Next Up | {} queued tracks",
-                upcoming_track_count(ui)
+                group_digits(upcoming_track_count(ui))
             ));
         }
     }

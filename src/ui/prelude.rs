@@ -23,6 +23,7 @@ pub(crate) use crate::config;
 pub(crate) use crate::discord::{
     DiscordPresence, PresenceActivity, PresencePlaybackState, artwork_cache_path,
 };
+pub(crate) use crate::format::group_digits;
 pub(crate) use crate::jellyfin::{
     JellyfinClient, JellyfinClientError, JellyfinItemSummary, JellyfinPlaylist, JellyfinTrack,
     stream_http_headers_for_token,

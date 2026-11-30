@@ -506,8 +506,12 @@ pub(crate) fn set_library_loaded(state: &Rc<RefCell<UiState>>) {
 
 pub(crate) fn library_progress_text(loaded: usize, total: Option<usize>) -> String {
     match total {
-        Some(total) if total > 0 => format!("Loading full library: {loaded} of {total} tracks"),
-        _ => format!("Loading full library: {loaded} tracks"),
+        Some(total) if total > 0 => format!(
+            "Loading full library: {} of {} tracks",
+            group_digits(loaded),
+            group_digits(total)
+        ),
+        _ => format!("Loading full library: {} tracks", group_digits(loaded)),
     }
 }
 
@@ -876,7 +880,10 @@ pub(crate) fn fetch_incremental_library_for_session(
     if !changed_track_ids.is_empty() {
         send_connection_status(
             sender.as_ref(),
-            &format!("Fetching {} changed tracks", changed_track_ids.len()),
+            &format!(
+                "Fetching {} changed tracks",
+                group_digits(changed_track_ids.len())
+            ),
         );
     }
     for ids in changed_track_ids.chunks(100) {
@@ -964,7 +971,7 @@ pub(crate) fn merge_incremental_playlists(
             sender,
             &format!(
                 "Refreshing {} changed playlists",
-                changed_playlist_ids.len()
+                group_digits(changed_playlist_ids.len())
             ),
         );
     }

@@ -312,7 +312,7 @@ pub(crate) fn artist_count_text(album_count: usize, song_count: usize) -> String
 
 pub(crate) fn count_text(count: usize, singular: &str, plural: &str) -> String {
     let noun = if count == 1 { singular } else { plural };
-    format!("{count} {noun}")
+    format!("{} {noun}", group_digits(count))
 }
 
 pub(crate) fn add_artist_vote(

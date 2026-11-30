@@ -96,7 +96,10 @@ pub(crate) fn next_up_page(state: Rc<RefCell<UiState>>) -> gtk::ScrolledWindow {
     page.set_margin_end(18);
     scroll.set_child(Some(&page));
 
-    let empty = collection_empty_state("Nothing queued yet");
+    let empty = collection_empty_state(
+        "Nothing queued yet",
+        "Play a track and the rest of its album queues up here.",
+    );
     empty.add_css_class("next-up-empty");
     page.append(&empty);
 

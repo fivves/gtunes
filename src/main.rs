@@ -3,6 +3,7 @@ mod cache;
 mod cast;
 mod config;
 mod discord;
+mod format;
 mod jellyfin;
 mod playback;
 mod ui;
