@@ -48,7 +48,11 @@ pub(crate) fn build_player_bar(state: Rc<RefCell<UiState>>) -> gtk::Box {
     loading_spinner.add_css_class("play-loading-spinner");
     loading_spinner.set_halign(Align::Center);
     loading_spinner.set_valign(Align::Center);
-    loading_spinner.set_visible(false);
+    // Stay visible and allocated: the overlay allocates an overlay child once,
+    // and a spinner that was hidden at that moment keeps a 0x0 allocation when
+    // it is shown later, so it draws nothing at all (a blank play button while
+    // a track loads). Opacity is what hides it, not visibility.
+    loading_spinner.set_opacity(0.0);
     play_overlay.add_overlay(&loading_spinner);
     state.borrow_mut().loading_spinner = Some(loading_spinner);
     transport.append(&play_overlay);
@@ -446,20 +450,24 @@ pub(crate) fn update_play_button(state: &UiState) {
         return;
     };
 
-    let is_buffering = state
-        .playback
-        .as_ref()
-        .map(PlaybackEngine::is_buffering)
-        .unwrap_or(false);
+    // `GTUNES_FORCE_BUFFERING=1` pins the play button's loading state on, so the
+    // spinner can be checked by eye without waiting for a real stream stall (the
+    // state it renders in is otherwise only visible for a second or two).
+    let is_buffering = std::env::var_os("GTUNES_FORCE_BUFFERING").is_some()
+        || state
+            .playback
+            .as_ref()
+            .map(PlaybackEngine::is_buffering)
+            .unwrap_or(false);
 
     if let Some(spinner) = state.loading_spinner.as_ref() {
         if is_buffering {
-            spinner.set_visible(true);
             spinner.start();
+            spinner.set_opacity(1.0);
             button.add_css_class("play-button-loading");
         } else {
             spinner.stop();
-            spinner.set_visible(false);
+            spinner.set_opacity(0.0);
             button.remove_css_class("play-button-loading");
         }
     }
