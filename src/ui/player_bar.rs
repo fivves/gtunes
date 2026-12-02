@@ -683,52 +683,140 @@ pub(crate) fn seek_waveform(state: &Rc<RefCell<UiState>>, area: &gtk::DrawingAre
 
 pub(crate) fn waveform_widget(state: Rc<RefCell<UiState>>) -> gtk::DrawingArea {
     let area = gtk::DrawingArea::new();
+    area.add_css_class("waveform");
     area.set_content_height(48);
     area.set_hexpand(true);
     area.set_tooltip_text(Some("Seek"));
 
+    // Where the pointer is, as a fraction of the width, so the scrub line follows
+    // it the way a DAW's playhead does before the seek is committed.
+    let hover: Rc<RefCell<Option<f64>>> = Rc::new(RefCell::new(None));
+
     let draw_state = state.borrow().waveform.clone();
-    area.set_draw_func(move |_, cr, width, height| {
-        rounded_rect(cr, 0.0, 0.0, width as f64, height as f64, 6.0);
-        cr.set_source_rgba(0.5, 0.5, 0.5, 0.10);
-        let _ = cr.fill();
+    let draw_hover = hover.clone();
+    area.set_draw_func(move |area, cr, width, height| {
+        // Both inks come from the theme: the accent from this widget's own `color`
+        // (see `.waveform` in styles.rs) and the foreground from the wave card it
+        // sits in. A theme switch or a new accent repaints correctly instead of
+        // leaving a hardcoded blue behind.
+        let accent = area.color();
+        let foreground = area.parent().map_or(accent, |card| card.color());
+        let (accent_r, accent_g, accent_b) = (
+            accent.red() as f64,
+            accent.green() as f64,
+            accent.blue() as f64,
+        );
+        let (fg_r, fg_g, fg_b) = (
+            foreground.red() as f64,
+            foreground.green() as f64,
+            foreground.blue() as f64,
+        );
 
+        let width = width as f64;
+        let height = height as f64;
+        let center = (height / 2.0).floor() + 0.5;
         let visual = draw_state.borrow();
-        let samples = visual.peaks.as_slice();
-        let progress = visual.progress;
-        let progress_x = width as f64 * progress;
-        let sample_count = samples.len().max(1);
-        let step = width as f64 / sample_count as f64;
-        let bar_width = (step - 1.0).max(1.0);
-        let center = height as f64 / 2.0;
-        let usable = height as f64 * 0.74;
+        let progress = visual.progress.clamp(0.0, 1.0);
+        let progress_x = width * progress;
+        let hover_fraction = *draw_hover.borrow();
 
+        // The line the bars mirror around, so the shape reads as a waveform rather
+        // than as a block of colour.
+        cr.set_source_rgba(fg_r, fg_g, fg_b, 0.10);
+        cr.set_line_width(1.0);
+        cr.move_to(0.0, center);
+        cr.line_to(width, center);
+        let _ = cr.stroke();
+
+        let samples = visual.peaks.as_slice();
         if samples.is_empty() {
-            cr.set_source_rgba(0.5, 0.5, 0.5, 0.28);
+            // No peaks generated yet: a flat line is honest, a fake shape is not.
+            cr.set_source_rgba(fg_r, fg_g, fg_b, 0.22);
             cr.set_line_width(1.0);
-            cr.move_to(9.0, center);
-            cr.line_to(width as f64 - 9.0, center);
+            cr.move_to(0.0, center);
+            cr.line_to(width, center);
+            let _ = cr.stroke();
+        } else {
+            // The generator hands back RMS-weighted peaks, which for normal masters
+            // sit around a fifth of the range: drawn straight they smother into a
+            // thin smear. Normalise to the loudest bar so the dynamics fill the
+            // height, with a floor so a near-silent item still shows a shape.
+            let usable = (height - 10.0).max(6.0);
+            let loudest = samples.iter().copied().fold(0.0_f32, f32::max).max(0.02);
+            let gain = 1.0 / loudest as f64;
+            let step = width / samples.len() as f64;
+            let gap = (step * 0.34).clamp(0.8, 1.6);
+            let bar_width = (step - gap).clamp(1.0, 3.0);
+            let radius = (bar_width / 2.0).min(1.0);
+            for (index, sample) in samples.iter().enumerate() {
+                let x = index as f64 * step + gap / 2.0;
+                let bar_height = ((*sample as f64 * gain) * usable).clamp(2.0, usable);
+                if x + bar_width / 2.0 <= progress_x {
+                    cr.set_source_rgba(accent_r, accent_g, accent_b, 1.0);
+                } else {
+                    cr.set_source_rgba(fg_r, fg_g, fg_b, 0.32);
+                }
+                rounded_rect(
+                    cr,
+                    x,
+                    center - bar_height / 2.0,
+                    bar_width,
+                    bar_height,
+                    radius,
+                );
+                let _ = cr.fill();
+            }
+        }
+
+        if let Some(fraction) = hover_fraction {
+            let x = (width * fraction).floor() + 0.5;
+            cr.set_source_rgba(fg_r, fg_g, fg_b, 0.45);
+            cr.set_line_width(1.0);
+            cr.move_to(x, 3.0);
+            cr.line_to(x, height - 3.0);
             let _ = cr.stroke();
         }
 
-        for (index, sample) in samples.iter().enumerate() {
-            let x = index as f64 * step;
-            let bar_height = (*sample as f64 * usable).max(3.0);
-            if x <= progress_x {
-                cr.set_source_rgb(0.16, 0.56, 0.68);
-            } else {
-                cr.set_source_rgba(0.5, 0.5, 0.5, 0.32);
-            }
-            rounded_rect(cr, x, center - bar_height / 2.0, bar_width, bar_height, 2.0);
-            let _ = cr.fill();
-        }
-
-        cr.set_source_rgba(0.0, 0.0, 0.0, 0.75);
+        // The playhead: a crisp full-height line on whole pixels, so it stays 2px
+        // sharp instead of smearing across three.
+        cr.set_source_rgba(fg_r, fg_g, fg_b, 0.92);
         cr.set_line_width(2.0);
-        cr.move_to(progress_x + 0.5, 5.0);
-        cr.line_to(progress_x + 0.5, height as f64 - 5.0);
+        cr.move_to(progress_x.floor(), 2.0);
+        cr.line_to(progress_x.floor(), height - 2.0);
         let _ = cr.stroke();
     });
+
+    let motion = gtk::EventControllerMotion::new();
+    {
+        let hover = hover.clone();
+        let area = area.clone();
+        motion.connect_motion(move |_, x, _| {
+            let width = f64::from(area.width());
+            if width <= 0.0 {
+                return;
+            }
+            let fraction = (x / width).clamp(0.0, 1.0);
+            let repaint = {
+                let mut current = hover.borrow_mut();
+                let changed = current.is_none_or(|prev| (prev - fraction).abs() > 0.002);
+                *current = Some(fraction);
+                changed
+            };
+            if repaint {
+                area.queue_draw();
+            }
+        });
+    }
+    {
+        let hover = hover.clone();
+        let area = area.clone();
+        motion.connect_leave(move |_| {
+            if hover.borrow_mut().take().is_some() {
+                area.queue_draw();
+            }
+        });
+    }
+    area.add_controller(motion);
 
     let click = gtk::GestureClick::new();
     {

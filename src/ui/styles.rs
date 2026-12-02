@@ -238,6 +238,14 @@ window {
   font-weight: 800;
 }
 
+/* Waveform ink. The played bars are drawn in this accent; the centre line,
+   unplayed bars and playhead come from the card's foreground, so the whole thing
+   follows light/dark and the theme's accent instead of a fixed blue. The draw
+   func reads this `color` for the accent. */
+.waveform {
+  color: @accent_bg_color;
+}
+
 .mono {
   color: alpha(@window_fg_color, .62);
   font-size: 10px;
