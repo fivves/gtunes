@@ -53,6 +53,11 @@ pub(crate) fn build_player_bar(state: Rc<RefCell<UiState>>) -> gtk::Box {
     // it is shown later, so it draws nothing at all (a blank play button while
     // a track loads). Opacity is what hides it, not visibility.
     loading_spinner.set_opacity(0.0);
+    // ...and because it is always allocated it now sits on top of the button's
+    // middle, so it must not swallow the click: can_target(FALSE) makes it
+    // transparent to input and the press reaches the play button underneath.
+    loading_spinner.set_can_target(false);
+    loading_spinner.set_can_focus(false);
     play_overlay.add_overlay(&loading_spinner);
     state.borrow_mut().loading_spinner = Some(loading_spinner);
     transport.append(&play_overlay);
