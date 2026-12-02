@@ -157,6 +157,8 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
             progress: 0.0,
             loaded_key: None,
             loading_key: None,
+            reveal: 1.0,
+            reveal_generation: 0,
         })),
         playback: PlaybackEngine::new().ok(),
         loading_spinner: None,

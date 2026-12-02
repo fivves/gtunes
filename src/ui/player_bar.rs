@@ -6,6 +6,13 @@ pub(crate) struct WaveformVisual {
     pub(crate) progress: f64,
     pub(crate) loaded_key: Option<WaveformKey>,
     pub(crate) loading_key: Option<WaveformKey>,
+    /// 0..1 ramp that grows the bars out of the centre line when a waveform
+    /// arrives, so a cached or freshly generated shape does not pop into a
+    /// finished picture.
+    pub(crate) reveal: f64,
+    /// Bumped every time a reveal starts, so a tick loop left over from the
+    /// previous waveform stops instead of fighting the new ramp.
+    pub(crate) reveal_generation: u64,
 }
 
 pub(crate) const PLAYER_ACTION_EDGE_INSET: i32 = 0;
@@ -608,7 +615,7 @@ pub(crate) fn load_selected_waveform(state: &Rc<RefCell<UiState>>) {
 
 pub(crate) fn apply_waveform_summary(state: &Rc<RefCell<UiState>>, summary: WaveformSummary) {
     let ui = state.borrow();
-    {
+    let generation = {
         let mut visual = ui.waveform.borrow_mut();
         if visual.loading_key.as_ref() != Some(&summary.key) {
             return;
@@ -616,11 +623,48 @@ pub(crate) fn apply_waveform_summary(state: &Rc<RefCell<UiState>>, summary: Wave
         visual.peaks = summary.peaks;
         visual.loaded_key = Some(summary.key);
         visual.loading_key = None;
-    }
+        // Start from the centre line and grow: the shape is already complete at
+        // this point, so without a ramp it just appears.
+        visual.reveal = 0.0;
+        visual.reveal_generation = visual.reveal_generation.wrapping_add(1);
+        visual.reveal_generation
+    };
     ui.waveform_status.set_text("Waveform loaded");
     if let Some(area) = ui.wave_area.as_ref() {
-        area.queue_draw();
+        animate_waveform_reveal(state, area, generation);
     }
+}
+
+/// Grow the bars from the centre line over a few frames. Runs off the frame
+/// clock rather than the playback tick, so it stays smooth while a stream is
+/// still buffering.
+fn animate_waveform_reveal(state: &Rc<RefCell<UiState>>, area: &gtk::DrawingArea, generation: u64) {
+    const REVEAL_DURATION: Duration = Duration::from_millis(420);
+    let state = Rc::downgrade(state);
+    let area = area.clone();
+    let started = std::time::Instant::now();
+    area.queue_draw();
+    gtk::glib::timeout_add_local(Duration::from_millis(16), move || {
+        let Some(state) = state.upgrade() else {
+            return gtk::glib::ControlFlow::Break;
+        };
+        let elapsed = started.elapsed().as_secs_f64() / REVEAL_DURATION.as_secs_f64();
+        let eased = 1.0 - (1.0 - elapsed.clamp(0.0, 1.0)).powi(3);
+        {
+            let ui = state.borrow();
+            let mut visual = ui.waveform.borrow_mut();
+            if visual.reveal_generation != generation {
+                return gtk::glib::ControlFlow::Break;
+            }
+            visual.reveal = eased;
+        }
+        area.queue_draw();
+        if elapsed + f64::EPSILON >= 1.0 {
+            gtk::glib::ControlFlow::Break
+        } else {
+            gtk::glib::ControlFlow::Continue
+        }
+    });
 }
 
 pub(crate) fn seek_waveform(state: &Rc<RefCell<UiState>>, area: &gtk::DrawingArea, x: f64) {
@@ -719,6 +763,7 @@ pub(crate) fn waveform_widget(state: Rc<RefCell<UiState>>) -> gtk::DrawingArea {
         let progress = visual.progress.clamp(0.0, 1.0);
         let progress_x = width * progress;
         let hover_fraction = *draw_hover.borrow();
+        let reveal = visual.reveal.clamp(0.0, 1.0);
 
         // The line the bars mirror around, so the shape reads as a waveform rather
         // than as a block of colour.
@@ -750,7 +795,13 @@ pub(crate) fn waveform_widget(state: Rc<RefCell<UiState>>) -> gtk::DrawingArea {
             let radius = (bar_width / 2.0).min(1.0);
             for (index, sample) in samples.iter().enumerate() {
                 let x = index as f64 * step + gap / 2.0;
-                let bar_height = ((*sample as f64 * gain) * usable).clamp(2.0, usable);
+                // The reveal scales the height, so the shape grows out of the
+                // centre line instead of appearing finished.
+                let full_height = ((*sample as f64 * gain) * usable).clamp(2.0, usable);
+                let bar_height = full_height * reveal;
+                if bar_height < 0.6 {
+                    continue;
+                }
                 if x + bar_width / 2.0 <= progress_x {
                     cr.set_source_rgba(accent_r, accent_g, accent_b, 1.0);
                 } else {
