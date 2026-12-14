@@ -153,17 +153,23 @@ pub(crate) fn update_mpris_metadata(ui: &mut UiState) {
     let title = track.title.clone();
     let artist = track.artist.clone();
     let album = track.album.clone();
+    // Cloned out so the immutable borrow on `track` ends before `mpris` is
+    // borrowed mutably below.
     let artwork_url = track.artwork_url.clone();
+    let thumbnail_artwork_url = track.thumbnail_artwork_url.clone();
 
     let Some(mpris) = ui.mpris.as_mut() else {
         return;
     };
 
     let duration = ui.playback.as_ref().and_then(PlaybackEngine::duration);
-    let cover_url = artwork_url.as_deref().map(|url| {
-        let path = artwork_cache_path(url);
-        format!("file://{}", path.to_string_lossy())
-    });
+    // Publish the decoded PNG the app already cached for its own sidebar
+    // cover, never a temp path that may not exist. The Jellyfin image URLs
+    // carry an api_key and must not be handed to other processes, so the
+    // local cache file is the only safe thing to publish. Nothing is decoded
+    // or downloaded here; `load_selected_cover_art` re-syncs the metadata
+    // once the decode lands.
+    let cover_url = mpris_cover_url(&thumbnail_artwork_url, &artwork_url);
 
     let metadata = MediaMetadata {
         title: Some(&title),

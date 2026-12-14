@@ -493,6 +493,28 @@ pub(crate) fn image_http_client() -> Result<&'static reqwest::blocking::Client, 
         .ok_or(ImageFetchError::Request("request client failed"))
 }
 
+/// The local PNG to publish over MPRIS for a cover, if one is on disk. The
+/// sidebar cover is decoded off-thread at `SELECTED_COVER_PX` from the
+/// thumbnail URL and cached as a PNG, so it is there by the time metadata is
+/// re-synced. Nothing is decoded or downloaded here: the metadata sync runs
+/// on the GTK main loop, and publishing a path that does not exist yet is
+/// worse than publishing nothing, because a consumer that fails to open it
+/// tends to stop retrying that URL. Falls back to whichever of the track's
+/// two URLs (full-size, thumbnail) has a cached PNG.
+pub(crate) fn mpris_cover_url(thumbnail: &Option<String>, full: &Option<String>) -> Option<String> {
+    for url in [thumbnail.as_deref(), full.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(path) = cover_disk_path(url, SELECTED_COVER_PX)
+            && path.is_file()
+        {
+            return url::Url::from_file_path(&path).ok().map(|u| u.to_string());
+        }
+    }
+    None
+}
+
 pub(crate) fn fetch_image_file(url: &str) -> Result<PathBuf, ImageFetchError> {
     let response = image_http_client()?
         .get(url)
@@ -788,5 +810,63 @@ mod cover_decode_tests {
         assert_eq!(decoded.url, url);
         assert_eq!(decoded.target_px, TILE_ART_PX);
         std::fs::remove_dir_all(&directory).ok();
+    }
+}
+
+#[cfg(test)]
+mod mpris_cover_tests {
+    use super::{SELECTED_COVER_PX, cover_disk_path, mpris_cover_url};
+    use crate::ui::models::UiTrack;
+
+    fn track_with_art() -> UiTrack {
+        UiTrack {
+            item_id: Some("track-1".to_string()),
+            date_last_saved: None,
+            album_id: Some("album-1".to_string()),
+            media_source_id: Some("track-1".to_string()),
+            stream_url: None,
+            fallback_stream_url: None,
+            stream_http_headers: Vec::new(),
+            artwork_url: Some(
+                "https://jellyfin.example/Items/album-1/Images/Primary?api_key=test"
+                    .to_string(),
+            ),
+            thumbnail_artwork_url: Some(
+                "https://jellyfin.example/Items/album-1/Images/Primary?maxWidth=220&maxHeight=220&quality=80&api_key=test"
+                    .to_string(),
+            ),
+            title: "Song".to_string(),
+            artist: "Artist".to_string(),
+            album_artist: None,
+            artist_images: Vec::new(),
+            album: "Album".to_string(),
+            disc_number: None,
+            track_number: None,
+            album_position: None,
+            duration: "3:00".to_string(),
+            quality: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_track_with_no_cached_png_publishes_nothing() {
+        // The exact bug: the old code published a temp path that had never
+        // been written. No PNG on disk must mean no artUrl, not a dead path.
+        let track = track_with_art();
+        assert!(mpris_cover_url(&track.thumbnail_artwork_url, &track.artwork_url).is_none());
+    }
+
+    #[test]
+    fn a_cached_png_is_published_as_a_file_url() {
+        let track = track_with_art();
+        let url = track.thumbnail_artwork_url.as_deref().expect("thumb url");
+        let path = cover_disk_path(url, SELECTED_COVER_PX).expect("cache path");
+        std::fs::create_dir_all(path.parent().expect("cache dir")).expect("create cache dir");
+        std::fs::write(&path, b"\x89PNG\r\n\x1a\n").expect("write png");
+        let published = mpris_cover_url(&track.thumbnail_artwork_url, &track.artwork_url)
+            .expect("published url");
+        assert!(published.starts_with("file://"), "got {published}");
+        assert!(published.ends_with(".png"), "got {published}");
+        std::fs::remove_file(&path).ok();
     }
 }
